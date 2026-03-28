@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Sign Language Virtual Playground</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #1a1a1a; font-family: sans-serif; }
+        
+        /* The 3D World */
+        #c { width: 100vw; height: 100vh; display: block; }
+
+        /* The Webcam Overlay (flipped for mirror effect) */
+        .video-container {
+            display: none; /* Hide the raw video feed */
+            z-index: 10;
+        }
+        #input_video {
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1); /* Mirror the video */
+            object-fit: cover;
+        }
+
+        /* UI Overlay */
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            right: 20px;
+            color: white;
+            pointer-events: none;
+            z-index: 20;
+            text-align: center;
+        }
+        
+        /* Buddy Dialogue Box */
+        #buddy-dialogue {
+            display: none;
+            background: rgba(0, 0, 0, 0.85);
+            border: 2px solid #00d2ff;
+            border-radius: 15px;
+            padding: 15px 25px;
+            font-size: 1.4rem;
+            margin: 0 auto 15px auto;
+            max-width: 600px;
+            box-shadow: 0 0 15px rgba(0, 210, 255, 0.3);
+        }
+        #buddy-name {
+            color: #00d2ff;
+            font-weight: bold;
+            margin-right: 10px;
+        }
+
+        #sub-text {
+            font-size: 1.2rem;
+            color: #ddd;
+            background: rgba(0, 0, 0, 0.5);
+            display: inline-block;
+            padding: 8px 16px;
+            border-radius: 20px;
+        }
+        
+        /* Custom Cursor */
+        #hand-cursor {
+            display: none; /* Hide 2D cursor in favor of 3D hand */
+        }
+        #hand-cursor.active {
+            background-color: rgba(0, 210, 255, 0.5);
+            border-color: #00d2ff;
+        }
+
+        /* Name Input UI */
+        #name-input-container {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.85);
+            padding: 30px;
+            border-radius: 20px;
+            border: 2px solid #00d2ff;
+            display: none;
+            pointer-events: auto;
+            z-index: 100;
+            text-align: center;
+        }
+        #name-input {
+            padding: 12px;
+            font-size: 1.2rem;
+            border-radius: 8px;
+            border: 1px solid #00d2ff;
+            background: #111;
+            color: white;
+            outline: none;
+            margin-right: 10px;
+        }
+        #name-submit {
+            padding: 12px 24px;
+            font-size: 1.2rem;
+            background: #00d2ff;
+            color: black;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: bold;
+        }
+    </style>
+    
+    <!-- Import Maps for Three.js -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    
+    <!-- MediaPipe Dependencies -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <div id="buddy-dialogue">
+            <span id="buddy-name">Buddy:</span>
+            <span id="buddy-text"></span>
+        </div>
+        <div id="sub-text">Prepare your hand!</div>
+    </div>
+
+    <div id="name-input-container">
+        <input type="text" id="name-input" placeholder="Your name...">
+        <button id="name-submit" onclick="window.submitName()">Submit</button>
+    </div>
+
+    <!-- Custom HTML Cursor tracked by Hand -->
+    <div id="hand-cursor"></div>
+
+    <!-- Webcam Feed -->
+    <div class="video-container">
+        <video id="input_video"></video>
+    </div>
+
+    <!-- Three.js Canvas -->
+    <canvas id="c"></canvas>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+        // --- GLOBAL VARIABLES ---
+        const videoElement = document.getElementById('input_video');
+        const subText = document.getElementById('sub-text');
+        const cursor = document.getElementById('hand-cursor');
+        const keyState = {}; // Track WASD
+        const collidables = []; // Objects that the player cannot walk through
+        let wellLight; // To make the well glow
+        let nameInputActive = false;
+        let movementDelayActive = false;
+        const yHistory = [];
+        const MAX_Y_HISTORY = 15; // Track last 15 frames (~0.5 seconds)
+        
+        // State
+        let isHandDetected = false;
+        let cursorX = 0, cursorY = 0;
+
+        // --- 1. THREE.JS SETUP (The Playground) ---
+        const canvas = document.querySelector('#c');
+        const renderer = new THREE.WebGLRenderer({canvas, antialias: true});
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        // Crucial for GLTF models to display correct colors and vibrance
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.0;
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x020205); // Deep night blue
+
+        // Fog for depth
+        scene.fog = new THREE.Fog(0x020205, 10, 50);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.y = 1.6; // Eye level
+        camera.position.z = 5;
+
+        // Lights
+        const hemiLight = new THREE.HemisphereLight(0x1a1a3a, 0x050505, 0.8); // Brighter cool moonlight ambient
+        scene.add(hemiLight);
+
+        const dirLight = new THREE.DirectionalLight(0xccccff, 0.7); // Stronger soft blue moonlight
+        dirLight.position.set(5, 15, 10);
+        scene.add(dirLight);
+
+        // --- Starfield ---
+        const starGeometry = new THREE.BufferGeometry();
+        const starMaterial = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: { value: 0 }
+            },
+            vertexShader: `
+                attribute float aOffset;
+                attribute float aSpeed;
+                varying float vTwinkle;
+                uniform float uTime;
+                void main() {
+                    // Individual twinkle calculation
+                    vTwinkle = 0.5 + 0.5 * sin(uTime * aSpeed + aOffset);
+                    vec4 mvPosition = modelViewMatrix * vec4( position, 1.0 );
+                    // Enhanced size for visibility (4.0 base)
+                    gl_PointSize = 4.0 * ( 300.0 / -mvPosition.z );
+                    gl_Position = projectionMatrix * mvPosition;
+                }
+            `,
+            fragmentShader: `
+                varying float vTwinkle;
+                void main() {
+                    float dist = distance(gl_PointCoord, vec2(0.5));
+                    // Create a soft glowing circle
+                    float alpha = smoothstep(0.5, 0.1, dist) * vTwinkle;
+                    if (alpha < 0.01) discard;
+                    gl_FragColor = vec4(1.0, 1.0, 1.0, alpha);
+                }
+            `,
+            transparent: true,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false // Prevents stars from occluding each other
+        });
+
+        const starVertices = [];
+        const starOffsets = [];
+        const starSpeeds = [];
+        for (let i = 0; i < 20000; i++) { // Doubled the star count
+            const x = (Math.random() - 0.5) * 2000;
+            const y = (Math.random() * 800) + 10; // Lifted stars slightly off the ground
+            const z = (Math.random() - 0.5) * 2000;
+            starVertices.push(x, y, z);
+            starOffsets.push(Math.random() * Math.PI * 2);
+            starSpeeds.push(1.5 + Math.random() * 2.5); // Variation in twinkle frequency
+        }
+        starGeometry.setAttribute('position', new THREE.Float32BufferAttribute(starVertices, 3));
+        starGeometry.setAttribute('aOffset', new THREE.Float32BufferAttribute(starOffsets, 1));
+        starGeometry.setAttribute('aSpeed', new THREE.Float32BufferAttribute(starSpeeds, 1));
+        const stars = new THREE.Points(starGeometry, starMaterial);
+        scene.add(stars);
+
+        const pointLight = new THREE.PointLight(0x00d2ff, 1, 10); // Neon blue light near start
+        pointLight.position.set(0, 2, -2);
+        scene.add(pointLight);
+
+        // Environment (Floor/Terrain)
+        const floorGeometry = new THREE.PlaneGeometry(100, 100);
+        const floorMaterial = new THREE.MeshStandardMaterial({ 
+            color: 0x348C31, // Grassy green
+            roughness: 1.0,  // Non-reflective surface
+            metalness: 0.0  // Non-metallic
+        });
+        const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+        floor.rotation.x = -Math.PI / 2; // Lay it flat
+        scene.add(floor);
+
+        // Subtle grid for spatial orientation
+        const gridHelper = new THREE.GridHelper(100, 100, 0x112211, 0x050505); // Darkened grid
+        gridHelper.position.y = 0.001; // Avoid Z-fighting with the floor
+        scene.add(gridHelper);
+
+        // Build scenery: Low-poly Trees and Rocks
+        const treeTrunkGeo = new THREE.CylinderGeometry(0.15, 0.2, 1);
+        const treeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x5D4037 }); // Brown
+        const treeLeavesGeo = new THREE.ConeGeometry(0.8, 2, 6);
+        const treeLeavesMat = new THREE.MeshStandardMaterial({ color: 0x2E7D32 }); // Green
+        const rockGeo = new THREE.DodecahedronGeometry(0.5, 0);
+        const rockMat = new THREE.MeshStandardMaterial({ color: 0x757575 }); // Gray
+
+        for (let i = 0; i < 80; i++) {
+            const x = (Math.random() - 0.5) * 80;
+            const z = (Math.random() - 0.5) * 80;
+            
+            // Avoid placing objects directly at the start or on the NPC
+            const dist = Math.sqrt(x*x + z*z);
+            if (dist < 6) continue;
+
+            if (Math.random() > 0.3) {
+                // Simple Tree
+                const tree = new THREE.Group();
+                const trunk = new THREE.Mesh(treeTrunkGeo, treeTrunkMat);
+                trunk.position.y = 0.5;
+                const leaves = new THREE.Mesh(treeLeavesGeo, treeLeavesMat);
+                leaves.position.y = 1.8;
+                tree.add(trunk, leaves);
+                tree.position.set(x, 0, z);
+                tree.scale.setScalar(0.8 + Math.random() * 0.5);
+                tree.userData.radius = 0.6; // Collision boundary
+                scene.add(tree);
+                collidables.push(tree);
+            } else {
+                // Random Rock
+                const rock = new THREE.Mesh(rockGeo, rockMat);
+                rock.position.set(x, 0.2, z);
+                rock.rotation.set(Math.random(), Math.random(), Math.random());
+                rock.scale.set(1 + Math.random(), 0.5 + Math.random() * 0.5, 1 + Math.random());
+                rock.userData.radius = 1.0; // Collision boundary
+                scene.add(rock);
+                collidables.push(rock);
+            }
+        }
+
+        // --- 1.1 EXTERNAL MODELS SETUP ---
+        const loader = new GLTFLoader();
+
+        // Add a small character (NPC)
+        const npcGroup = new THREE.Group();
+        npcGroup.position.set(0, 0.5, -5); // Place it 5 units away
+        npcGroup.rotation.y = Math.PI / 2; // Rotate by 90 degrees
+        npcGroup.userData.radius = 0.8;
+        collidables.push(npcGroup);
+        scene.add(npcGroup);
+
+        loader.load('fox.glb', (gltf) => {
+            const model = gltf.scene;
+            // Adjust scale if the blender model is too large/small
+            // model.scale.set(0.02, 0.02, 0.02); 
+            model.position.y = -5; 
+            npcGroup.add(model);
+        }, undefined, (error) => {
+            console.error('Fox load failed. Using fallback.', error);
+            npcGroup.add(new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.4), new THREE.MeshStandardMaterial({ color: 0xff4444 })));
+        });
+
+        // Add a Well and a Wizard at a distance
+        const wellGroup = new THREE.Group();
+        wellGroup.position.set(20, 0, -20);
+        wellGroup.userData.radius = 0.9;
+        collidables.push(wellGroup);
+        scene.add(wellGroup);
+
+        loader.load('well.glb', (gltf) => {
+            const model = gltf.scene;
+            model.scale.set(0.01, 0.01, 0.01);
+            wellGroup.add(model);
+        });
+
+        // Add a magical glow source inside the well
+        wellLight = new THREE.PointLight(0x00ffff, 0, 10);
+        wellLight.position.set(0, 1.5, 0);
+        wellGroup.add(wellLight);
+
+        const npcLight = new THREE.PointLight(0xffaa00, 1.5, 8); // Warm light for NPC
+        npcLight.position.set(0, 2, 0);
+        npcGroup.add(npcLight);
+
+        function updateResponseBubble(text) {
+            const dialogueBox = document.getElementById('buddy-dialogue');
+            const dialogueText = document.getElementById('buddy-text');
+            
+            dialogueText.innerText = text;
+            dialogueBox.style.display = 'block';
+            
+            // Auto-hide dialogue after 5 seconds
+            if (window.dialogueTimeout) clearTimeout(window.dialogueTimeout);
+            window.dialogueTimeout = setTimeout(() => {
+                dialogueBox.style.display = 'none';
+            }, 5000);
+        }
+
+        // Global name submission handler
+        window.submitName = () => {
+            const nameField = document.getElementById('name-input');
+            const name = nameField.value.trim();
+            if (name) {
+                document.getElementById('name-input-container').style.display = 'none';
+                updateResponseBubble(`Hello ${name}! Want to learn magic?`);
+                currentPhraseIndex = 2; // Move to Magic Question state
+                nameInputActive = false;
+            }
+        };
+
+        // --- 3D SKELETON SETUP ---
+        const handGroup = new THREE.Group();
+        camera.add(handGroup); // Attach hand to camera
+        scene.add(camera);     // Ensure camera is in scene if it has children
+        handGroup.position.set(0, 0, -1.2); // Position 1.2 units in front of lens
+
+        const joints = [];
+        const jointGeo = new THREE.SphereGeometry(0.015);
+        const jointMat = new THREE.MeshStandardMaterial({ color: 0x00d2ff, emissive: 0x00d2ff, emissiveIntensity: 0, roughness: 0.3, metalness: 0.2 });
+        
+        for (let i = 0; i < 21; i++) {
+            const joint = new THREE.Mesh(jointGeo, jointMat);
+            handGroup.add(joint);
+            joints.push(joint);
+        }
+
+        const connections = [
+            [0,1],[1,2],[2,3],[3,4],         // Thumb
+            [0,5],[5,6],[6,7],[7,8],         // Index
+            [0,9],[9,10],[10,11],[11,12],    // Middle
+            [0,13],[13,14],[14,15],[15,16],  // Ring
+            [0,17],[17,18],[18,19],[19,20],  // Pinky
+            [5,9],[9,13],[13,17]             // Palm
+        ];
+
+        const boneMat = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.3, metalness: 0.2 });
+        const boneMeshes = connections.map(() => new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 1), boneMat));
+        boneMeshes.forEach(mesh => handGroup.add(mesh));
+
+        const _v = new THREE.Vector3();
+        const _up = new THREE.Vector3(0, 1, 0);
+
+        function updateSkeleton(landmarks) {
+            const aspect = window.innerWidth / window.innerHeight;
+            
+            // 1. Update Joint Positions
+            landmarks.forEach((lm, i) => {
+                // Map MediaPipe [0,1] to local 3D space
+                // We mirror X (1.0 - lm.x) because the camera feed is usually mirrored
+                joints[i].position.set(
+                    (0.5 - lm.x) * aspect, 
+                    (0.5 - lm.y), 
+                    -lm.z * 0.5 // Depth scaling
+                );
+            });
+
+            // 2. Update Bones
+            connections.forEach((conn, i) => {
+                const p1 = joints[conn[0]].position;
+                const p2 = joints[conn[1]].position;
+                const bone = boneMeshes[i];
+                
+                bone.position.copy(p1).lerp(p2, 0.5);
+                bone.scale.set(1, p1.distanceTo(p2), 1);
+                _v.subVectors(p2, p1).normalize();
+                bone.quaternion.setFromUnitVectors(_up, _v);
+            });
+        }
+
+        // Input Handling (WASD)
+        document.addEventListener('keydown', (e) => keyState[e.code] = true);
+        document.addEventListener('keyup', (e) => keyState[e.code] = false);
+
+        // --- 2. LOGIC LAYER (Gesture Recognition) ---
+        
+        // Human-readable mapping for MediaPipe Landmark Indices
+        const HAND = {
+            WRIST: 0, THUMB_TIP: 4, THUMB_IP: 3,
+            INDEX_TIP: 8, INDEX_PIP: 6, MIDDLE_TIP: 12, MIDDLE_PIP: 10,
+            RING_TIP: 16, RING_PIP: 14, PINKY_TIP: 20, PINKY_PIP: 18,
+            PINKY_MCP: 17
+        };
+
+        // Phrase Dictionary: 1 = Extended, 0 = Curled
+        // Order: [Thumb, Index, Middle, Ring, Pinky]
+        const PHRASES = [
+            { name: "First Meeting", text: "Greet Buddy with a 'Hello' 🖐️", rules: [1, 1, 1, 1, 1], response: "Hi! I'm Buddy. Follow me!" },
+            // State for following Buddy to the well
+            { name: "The Journey", text: "Keep up with Buddy 🦊", rules: [], response: "We made it!" },
+            { name: "A Magical Choice", text: "Do you wish to learn magic? ✨", rules: null } // Branching choice handled in logic
+        ];
+
+        let currentPhraseIndex = 0;
+        let storyFinished = false;
+        let matchTimer = 0; // Frames held
+        const MATCH_THRESHOLD = 20; // Hold for ~1 sec to confirm
+
+        // Helper: Euclidean Distance squared
+        function distSq(p1, p2) {
+            return (p1.x - p2.x)**2 + (p1.y - p2.y)**2;
+        }
+
+        /**
+         * Advanced heuristic: Check all 5 fingers
+         */
+        function getFingerState(landmarks) {
+            const state = [0, 0, 0, 0, 0];
+            const wrist = landmarks[HAND.WRIST];
+
+            // 1. Thumb: Check if tip is farther from pinky knuckle than the IP joint
+            // Using Pinky MCP as a stable anchor for thumb extension width-wise
+            const thumbTip = landmarks[HAND.THUMB_TIP];
+            const thumbIP = landmarks[HAND.THUMB_IP];
+            const pinkyMCP = landmarks[HAND.PINKY_MCP];
+
+            if (distSq(thumbTip, pinkyMCP) > distSq(thumbIP, pinkyMCP)) {
+                state[0] = 1;
+            }
+
+            // 2. Fingers (Index to Pinky)
+            // Compare Tip distance to wrist vs PIP distance to wrist
+            const fingerIndices = [
+                { tip: HAND.INDEX_TIP, pip: HAND.INDEX_PIP },
+                { tip: HAND.MIDDLE_TIP, pip: HAND.MIDDLE_PIP },
+                { tip: HAND.RING_TIP, pip: HAND.RING_PIP },
+                { tip: HAND.PINKY_TIP, pip: HAND.PINKY_PIP }
+            ];
+
+            fingerIndices.forEach((f, index) => {
+                const tip = landmarks[f.tip];
+                const pip = landmarks[f.pip];
+                
+                // If tip is further from wrist than PIP, it's extended
+                if (distSq(tip, wrist) > distSq(pip, wrist)) {
+                    state[index + 1] = 1; // +1 because 0 is thumb
+                }
+            });
+            
+            return state;
+        }
+
+        // Compare two arrays
+        function checkMatch(current, target) {
+            // Special case: Thumb is often tricky. For "PEACE" (0,1,1,0,0), 
+            // sometimes users don't tuck thumb perfectly. 
+            // We will strictly check the 4 fingers, and be lenient on thumb unless it's strictly required (like ILY)
+            
+            // Strict check
+            return JSON.stringify(current) === JSON.stringify(target);
+        }
+
+        function onResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandDetected = true;
+                const landmarks = results.multiHandLandmarks[0];
+
+                // Initialize finger state at the start so it's available for all logic branches
+                const currentFingers = getFingerState(landmarks);
+
+                // 0. Update 3D Skeleton
+                handGroup.visible = true;
+                updateSkeleton(landmarks);
+
+                // 1. Get Hand Position (Use Index Finger Base [5] or Wrist [0] for stability)
+                // MediaPipe coords are normalized 0.0 - 1.0 (Top-Left origin)
+                // We mirror X because the video is mirrored
+                const x = 1.0 - landmarks[9].x; 
+                const y = landmarks[9].y;
+
+                cursorX = x;
+                cursorY = y;
+
+                // Track Y movement for nodding detection
+                yHistory.push(y);
+                if (yHistory.length > MAX_Y_HISTORY) yHistory.shift();
+
+                // 2. Proximity & Story Logic
+                const distToNPC = camera.position.distanceTo(npcGroup.position);
+                // Be more lenient with distance at the well (Magic Choice phase)
+                const isNearNPC = currentPhraseIndex === 2 ? distToNPC < 6 : distToNPC < 3;
+
+                if (!isNearNPC) {
+                    if (currentPhraseIndex === 0) {
+                        subText.innerText = "Walk around (WASD) and find the Fox.";
+                    } else if (currentPhraseIndex === 1 && !storyFinished) {
+                        subText.innerText = "Don't lose him! Follow Buddy to the well.";
+                    } else {
+                        subText.innerText = ""; // Only show exploration text at the start
+                    }
+                    matchTimer = 0;
+                    return;
+                }
+
+                // 2.5 Skip gesture logic if we are just following Buddy
+                if (currentPhraseIndex === 1 && !storyFinished) {
+                    subText.innerText = "Journey: " + PHRASES[currentPhraseIndex].text;
+                    return;
+                }
+
+                // 2.6 Branching logic for the Magic Choice
+                if (currentPhraseIndex === 2 && !storyFinished) {
+                    const isFist = checkMatch(currentFingers, [0, 0, 0, 0, 0]);
+                    
+                    // Calculate vertical range of movement in the recent history
+                    const minY = Math.min(...yHistory);
+                    const maxY = Math.max(...yHistory);
+                    const isNodding = (maxY - minY) > 0.08; // Threshold for vertical "nod"
+
+                    const isYes = isFist && isNodding;
+
+                    // Precise "No" detection: Check if Index and Middle tips are physically touching the Thumb tip
+                    const distIndexThumb = distSq(landmarks[HAND.INDEX_TIP], landmarks[HAND.THUMB_TIP]);
+                    const distMiddleThumb = distSq(landmarks[HAND.MIDDLE_TIP], landmarks[HAND.THUMB_TIP]);
+
+                    // "No" detection: Index and Middle tips touching Thumb tip
+                    // User requirement: Ring (3) and Pinky (4) must be down (curled)
+                    const isNo = distIndexThumb < 0.007 && distMiddleThumb < 0.007 && 
+                                 currentFingers[3] === 0 && currentFingers[4] === 0;
+                    
+                    if (isYes || isNo) {
+                        matchTimer++;
+                        subText.innerText = isYes ? "Action: YES ✊ (Keep nodding!)" : "Action: NO 👌 (Hold it!)";
+                        subText.style.color = "#00ff00";
+                        jointMat.color.setHex(0x00ff00);
+                        // Visual "charging" effect while holding
+                        jointMat.emissiveIntensity = (matchTimer / MATCH_THRESHOLD) * 2;
+
+                        if (matchTimer > MATCH_THRESHOLD) {
+                            // Success Flash Effect
+                            const oldBg = scene.background.getHex();
+                            scene.background.setHex(isYes ? 0x00ffcc : 0xffaa00); // Cyan for Yes, Gold for No
+                            jointMat.emissiveIntensity = 10;
+                            
+                            setTimeout(() => {
+                                scene.background.setHex(oldBg);
+                                jointMat.emissiveIntensity = 0;
+                            }, 600);
+
+                            const response = isYes ? "Great! The well glows with power..." : "No problem! We can just rest here.";
+                            if (isYes && wellLight) {
+                                wellLight.intensity = 10; // Trigger the magic glow
+                            }
+                            updateResponseBubble(response);
+                            storyFinished = true;
+                        }
+                    } else {
+                        matchTimer = 0;
+                        subText.innerText = "Nod your Fist ✊ for Yes | Index & Middle to Thumb 👌 for No";
+                        subText.style.color = "#ddd";
+                        jointMat.color.setHex(0x00d2ff);
+                        jointMat.emissiveIntensity = 0;
+                    }
+                    return; 
+                }
+
+                if (storyFinished) {
+                    subText.innerText = "You've completed the story. Thanks for playing!";
+                    return;
+                }
+
+                // 3. Analyze Fingers
+                const currentGoal = PHRASES[currentPhraseIndex];
+                
+                // Check match
+                if (checkMatch(currentFingers, currentGoal.rules)) {
+                    matchTimer++;
+                    cursor.classList.add('active');
+                    jointMat.color.setHex(0x00ff00); // Turn skeleton green on match
+                    boneMat.color.setHex(0x00ff00);
+                    subText.innerText = "Gesture Detected! Hold...";
+                    subText.style.color = "#00ff00";
+                    
+                    if (matchTimer > MATCH_THRESHOLD) {
+                        // SUCCESS!
+                        jointMat.color.setHex(0xffff00); // Flash yellow
+                        boneMat.color.setHex(0xffff00);
+                        triggerSuccess();
+                    }
+                } else {
+                    matchTimer = 0;
+                    cursor.classList.remove('active');
+                    subText.innerText = currentGoal.text;
+                    subText.style.color = "#ddd";
+                    jointMat.color.setHex(0x00d2ff);
+                    boneMat.color.setHex(0xcccccc);
+                }
+                
+                // Update UI text
+
+            } else {
+                isHandDetected = false;
+                handGroup.visible = false;
+                yHistory.length = 0; // Clear history when hand is lost
+                subText.innerText = "WASD to Move | Show hand to interact";
+            }
+        }
+
+        function triggerSuccess() {
+            matchTimer = 0;
+            
+            const phrase = PHRASES[currentPhraseIndex];
+            updateResponseBubble(phrase.response);
+
+            // Delay the Fox's movement so the user can read the first response
+            if (currentPhraseIndex === 0) {
+                movementDelayActive = true;
+                setTimeout(() => { movementDelayActive = false; }, 3000); 
+            }
+
+            // Visual Celebration: Flash background (still applies to the "Hello" response)
+            const oldBg = scene.background.getHex();
+            scene.background.setHex(0x00aa00); // Success Green
+            setTimeout(() => {
+                scene.background.setHex(oldBg);
+            }, 500);
+
+            // Move to next phrase
+            if (currentPhraseIndex < PHRASES.length - 1) {
+                currentPhraseIndex++; // This will now only increment if there's a next phrase
+            } else {
+                storyFinished = true; // Story finishes after "Hello"
+            }
+        }
+
+        // --- 3. MEDIAPIPE INITIALIZATION ---
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({image: videoElement});
+                },
+                width: 640,
+                height: 480
+            });
+            cameraUtils.start();
+        } else {
+            taskDisplay.innerText = "Error: Camera access denied.";
+            subText.innerText = "Use HTTPS or localhost.";
+            console.error("navigator.mediaDevices is undefined. Secure Context required.");
+        }
+
+
+        // --- 4. RENDER LOOP & INTERACTION ---
+
+        function checkCollision(newPos) {
+            for (let obj of collidables) {
+                // Check distance on XZ plane
+                const dx = newPos.x - obj.position.x;
+                const dz = newPos.z - obj.position.z;
+                const distance = Math.sqrt(dx * dx + dz * dz);
+                if (distance < (obj.userData.radius || 0.5)) return true;
+            }
+            return false;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Movement Logic
+            const speed = 0.1;
+            const prevPos = camera.position.clone();
+            const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+            const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+            
+            // Flatten movement to XZ plane (walk, don't fly)
+            forward.y = 0; forward.normalize();
+            right.y = 0; right.normalize();
+
+            if (keyState['KeyW']) camera.position.addScaledVector(forward, speed);
+            if (keyState['KeyS']) camera.position.addScaledVector(forward, -speed);
+            if (keyState['KeyA']) camera.position.addScaledVector(right, -speed);
+            if (keyState['KeyD']) camera.position.addScaledVector(right, speed);
+
+            // Collision detection for player
+            if (checkCollision(camera.position)) {
+                camera.position.copy(prevPos);
+            }
+
+            // Fox movement and interaction logic
+            if (currentPhraseIndex >= 1 && !storyFinished && !movementDelayActive) {
+                const target = new THREE.Vector3(18, 0.5, -18);
+                const reachedWell = npcGroup.position.distanceTo(target) <= 0.5;
+
+                if (currentPhraseIndex === 1 && !reachedWell) {
+                    const direction = target.clone().sub(npcGroup.position).normalize();
+                    npcGroup.position.addScaledVector(direction, 0.04);
+                    
+                    // Explicitly rotate fox to face the target it is walking towards
+                    const lookTarget = new THREE.Vector3(target.x, npcGroup.position.y, target.z);
+                    npcGroup.lookAt(lookTarget);
+                } else {
+                    // Face the player during conversation (Name Input or Magic Choice)
+                    const playerTarget = new THREE.Vector3(camera.position.x, npcGroup.position.y, camera.position.z);
+                    npcGroup.lookAt(playerTarget);
+                    
+                    if (currentPhraseIndex === 1 && reachedWell && !nameInputActive && !storyFinished) {
+                        nameInputActive = true;
+                        updateResponseBubble("What is your name?");
+                        document.getElementById('name-input-container').style.display = 'block';
+                    }
+                }
+            }
+
+            // Pass elapsed time to the star shader for per-vertex animation
+            stars.material.uniforms.uTime.value = Date.now() * 0.001;
+
+            // Make NPC face player
+            //npcGroup.lookAt(camera.position.x, npcGroup.position.y, camera.position.z);
+
+            renderer.render(scene, camera);
+        }
+
+        // Handle Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+
+    </script>
+</body>
+</html>
