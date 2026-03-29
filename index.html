@@ -308,8 +308,16 @@
             }
         }
 
-        // --- 1.1 EXTERNAL MODELS SETUP ---
-        const loader = new GLTFLoader();
+        // --- 1.1 EXTERNAL MODELS SETUP with Loading Management ---
+        const loadingManager = new THREE.LoadingManager();
+        loadingManager.onStart = (url) => console.log('Started loading:', url);
+        loadingManager.onLoad = () => console.log('All 3D assets loaded successfully.');
+        loadingManager.onError = (url) => {
+            console.error('There was an error loading:', url);
+            subText.innerText = "Error loading 3D assets. Check connection.";
+        };
+
+        const loader = new GLTFLoader(loadingManager);
 
         // Add a small character (NPC)
         const npcGroup = new THREE.Group();
@@ -319,7 +327,7 @@
         collidables.push(npcGroup);
         scene.add(npcGroup);
 
-        loader.load('fox.glb', (gltf) => {
+        loader.load('./fox.glb', (gltf) => {
             const model = gltf.scene;
             // Adjust scale if the blender model is too large/small
             // model.scale.set(0.02, 0.02, 0.02); 
@@ -337,10 +345,15 @@
         collidables.push(wellGroup);
         scene.add(wellGroup);
 
-        loader.load('well.glb', (gltf) => {
+        loader.load('./well.glb', (gltf) => {
             const model = gltf.scene;
             model.scale.set(0.01, 0.01, 0.01);
             wellGroup.add(model);
+        }, undefined, (error) => {
+            console.error('Well load failed. Using fallback.', error);
+            const wellBase = new THREE.Mesh(new THREE.CylinderGeometry(1.2, 1.2, 1, 16), new THREE.MeshStandardMaterial({ color: 0x666666 }));
+            wellBase.position.y = 0.5;
+            wellGroup.add(wellBase);
         });
 
         // Add a magical glow source inside the well
