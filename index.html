@@ -104,6 +104,29 @@
             cursor: pointer;
             font-weight: bold;
         }
+
+        /* Expanded Note UI */
+        #note-ui {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: #fdf5e6;
+            color: #5d4037;
+            padding: 40px;
+            border-radius: 2px;
+            border: 1px solid #d2b48c;
+            display: none;
+            pointer-events: auto;
+            z-index: 150;
+            box-shadow: 0 0 50px rgba(0,0,0,0.8), inset 0 0 100px rgba(210,180,140,0.2);
+            max-width: 400px;
+            text-align: center;
+            font-family: 'Georgia', serif;
+            line-height: 1.6;
+        }
+        #note-ui h3 { margin-top: 0; border-bottom: 1px solid #d2b48c; padding-bottom: 10px; }
+        #note-close { margin-top: 20px; color: #8b4513; cursor: pointer; text-decoration: underline; font-size: 0.9rem; }
     </style>
     
     <!-- Import Maps for Three.js -->
@@ -132,8 +155,15 @@
         <div id="sub-text">Prepare your hand!</div>
     </div>
 
+    <div id="note-ui">
+        <h3>The Secret Note</h3>
+        <div id="note-content"></div>
+        <div id="note-close" onclick="this.parentElement.style.display='none'">[ Close Note ]</div>
+    </div>
+
     <div id="name-input-container">
-        <input type="text" id="name-input" placeholder="Your name...">
+        <input type="text" id="name-input" placeholder="Your name..." 
+               onkeydown="if(event.key === 'Enter') window.submitName()">
         <button id="name-submit" onclick="window.submitName()">Submit</button>
     </div>
 
@@ -158,6 +188,7 @@
         const cursor = document.getElementById('hand-cursor');
         const keyState = {}; // Track WASD
         const collidables = []; // Objects that the player cannot walk through
+        let paperMesh; // The interactable note
         let wellLight; // To make the well glow
         let nameInputActive = false;
         let movementDelayActive = false;
@@ -436,6 +467,14 @@
         wellLight.position.set(0, 1.5, 0);
         wellGroup.add(wellLight);
 
+        // Add a Secret Note on the floor near the well
+        const paperGeo = new THREE.PlaneGeometry(0.4, 0.5);
+        const paperMat = new THREE.MeshStandardMaterial({ color: 0xffffff, side: THREE.DoubleSide, fog: false });
+        paperMesh = new THREE.Mesh(paperGeo, paperMat);
+        paperMesh.rotation.x = -Math.PI / 2;
+        paperMesh.position.set(22, 0.02, -18); // Near the well
+        scene.add(paperMesh);
+
         const npcLight = new THREE.PointLight(0xffaa00, 1.5, 8); // Warm light for NPC
         npcLight.position.set(0, 2, 0);
         npcGroup.add(npcLight);
@@ -545,7 +584,9 @@
             { name: "First Meeting", text: "Greet Buddy with a 'Hello' 🖐️", rules: [1, 1, 1, 1, 1], response: "Hi! I'm Buddy. Follow me!" },
             // State for following Buddy to the well
             { name: "The Journey", text: "Keep up with Buddy 🦊", rules: [], response: "We made it!" },
-            { name: "A Magical Choice", text: "Do you wish to learn magic? ✨", rules: null } // Branching choice handled in logic
+            { name: "A Magical Choice", text: "Do you wish to learn magic? ✨", rules: null },
+            { name: "Discovery", text: "Use 'Look' ✌️ to find the secret note nearby!", rules: null },
+            { name: "The Secret", text: "Sign 'OK' 👌 to pick up and read the note!", rules: null }
         ];
 
         let currentPhraseIndex = 0;
@@ -614,6 +655,11 @@
 
                 // Initialize finger state at the start so it's available for all logic branches
                 const currentFingers = getFingerState(landmarks);
+                
+                // Calculate hand scale (palm width) to normalize gesture thresholds
+                // Distance between Index MCP (5) and Pinky MCP (17)
+                const palmSize = Math.sqrt(distSq(landmarks[HAND.INDEX_PIP], landmarks[HAND.PINKY_MCP]));
+                const pinchThresholdSq = (palmSize * 0.45) ** 2; // Dynamic threshold based on hand size
 
                 // 0. Update 3D Skeleton
                 handGroup.visible = true;
@@ -648,17 +694,29 @@
                 // Track Y movement for nodding detection
                 yHistory.push(y);
                 if (yHistory.length > MAX_Y_HISTORY) yHistory.shift();
-
+                
                 // 2. Proximity & Story Logic
                 const distToNPC = camera.position.distanceTo(npcGroup.position);
-                // Be more lenient with distance at the well (Magic Choice phase)
-                const isNearNPC = currentPhraseIndex === 2 ? distToNPC < 6 : distToNPC < 3;
+                const distToPaper = camera.position.distanceTo(paperMesh.position);
+                
+                // Determine if we are near the relevant target for the current phase
+                let isNearTarget = false;
+                if (currentPhraseIndex <= 2) {
+                    isNearTarget = currentPhraseIndex === 2 ? distToNPC < 6 : distToNPC < 3;
+                } else {
+                    isNearTarget = distToPaper < 6; // Focus on the paper for discovery/reading
+                }
 
-                if (!isNearNPC) {
+                if (!isNearTarget) {
                     if (currentPhraseIndex === 0) {
                         subText.innerText = "WASD: Walk | V-Sign ✌️: Look around | Find Buddy";
                     } else if (currentPhraseIndex === 1 && !storyFinished) {
                         subText.innerText = "Don't lose him! Follow Buddy to the well.";
+                    } else if (currentPhraseIndex === 3 || currentPhraseIndex === 4) {
+                        subText.innerText = "Search the ground near the well...";
+                        // Reset visual state if we walk away
+                        paperMesh.scale.set(1, 1, 1);
+                        paperMesh.position.y = 0.02;
                     } else {
                         subText.innerText = ""; // Only show exploration text at the start
                     }
@@ -672,13 +730,46 @@
                     return;
                 }
 
+                // 2.5.5 Logic for finding the Paper with the "Look" gesture
+                if (currentPhraseIndex === 3 && !storyFinished) {
+                    if (isLooking) {
+                        // Check if camera is pointing at the paper
+                        const camDir = new THREE.Vector3();
+                        camera.getWorldDirection(camDir);
+                        const toPaper = paperMesh.position.clone().sub(camera.position).normalize();
+                        const dot = camDir.dot(toPaper);
+
+                        if (dot > 0.96 && distToPaper < 5) {
+                            matchTimer++;
+                            
+                            // Visual Expansion Effect: Scale the 3D note as you look at it
+                            const expandScale = 1 + (matchTimer / MATCH_THRESHOLD) * 2;
+                            paperMesh.scale.set(expandScale, expandScale, expandScale);
+                            
+                            subText.innerText = "Focusing on the note... 📜";
+                            if (matchTimer > MATCH_THRESHOLD) {
+                                matchTimer = 0;
+                                currentPhraseIndex = 4; // Move to "The Secret" (Yes/No choice)
+                                updateResponseBubble("You found a note! Want to read it?");
+                            }
+                        } else {
+                            matchTimer = 0;
+                            if (paperMesh.scale.x > 1) paperMesh.scale.lerp(new THREE.Vector3(1, 1, 1), 0.1);
+                            subText.innerText = "Use the 'Look' ✌️ sign to find the note on the floor.";
+                        }
+                    } else {
+                        subText.innerText = PHRASES[currentPhraseIndex].text;
+                    }
+                    return;
+                }
+
                 // If we are looking around, skip story gesture matching for this frame
                 if (isLooking) {
                     return;
                 }
 
                 // 2.6 Branching logic for the Magic Choice
-                if (currentPhraseIndex === 2 && !storyFinished) {
+                if ((currentPhraseIndex === 2 || currentPhraseIndex === 4) && !storyFinished) {
                     const isFist = checkMatch(currentFingers, [0, 0, 0, 0, 0]);
                     
                     // Calculate vertical range of movement in the recent history
@@ -692,15 +783,33 @@
                     const distIndexThumb = distSq(landmarks[HAND.INDEX_TIP], landmarks[HAND.THUMB_TIP]);
                     const distMiddleThumb = distSq(landmarks[HAND.MIDDLE_TIP], landmarks[HAND.THUMB_TIP]);
 
-                    // "No" detection: Index and Middle tips touching Thumb tip
-                    // User requirement: Ring (3) and Pinky (4) must be down (curled)
-                    // Relaxed the threshold to 0.02 for better reliability
-                    const isNo = distIndexThumb < 0.02 && distMiddleThumb < 0.02 && 
+                    // "No" detection: Index and Middle tips touching Thumb tip.
+                    // To distinguish from a Fist, the Thumb must be extended (currentFingers[0] === 1).
+                    const isNo = currentFingers[0] === 1 && 
+                                 distIndexThumb < pinchThresholdSq && 
+                                 distMiddleThumb < pinchThresholdSq && 
                                  currentFingers[3] === 0 && currentFingers[4] === 0;
                     
-                    if (isYes || isNo) {
+                    // "OK" detection: Index and Thumb tips touching, others extended.
+                    const isOk = distIndexThumb < pinchThresholdSq && currentFingers[1] === 0 && 
+                                 currentFingers[2] === 1 && currentFingers[3] === 1 && currentFingers[4] === 1;
+
+                    const isActionMade = (currentPhraseIndex === 2) ? (isYes || isNo) : (isOk || isNo);
+
+                    if (isActionMade) {
                         matchTimer++;
-                        subText.innerText = isYes ? "Action: YES ✊ (Keep nodding!)" : "Action: NO 👌 (Hold it!)";
+                        if (currentPhraseIndex === 2) {
+                            subText.innerText = isYes ? "Action: YES ✊ (Keep nodding!)" : "Action: NO 👌 (Hold it!)";
+                        } else {
+                            subText.innerText = isOk ? "Action: PICK UP 👌 (Hold it!)" : "Action: NO 👌 (Hold it!)";
+                            
+                            // Visual "Pick Up" expansion effect
+                            if (isOk) {
+                                const pickUpScale = 1 + (matchTimer / MATCH_THRESHOLD) * 4;
+                                paperMesh.scale.set(pickUpScale, pickUpScale, pickUpScale);
+                                paperMesh.position.y = 0.02 + (matchTimer / MATCH_THRESHOLD) * 0.8;
+                            }
+                        }
                         subText.style.color = "#00ff00";
                         jointMat.color.setHex(0x00ff00);
                         // Visual "charging" effect while holding
@@ -717,16 +826,37 @@
                                 jointMat.emissiveIntensity = 0;
                             }, 600);
 
-                            const response = isYes ? "Great! The well glows with power..." : "No problem! We can just rest here.";
-                            if (isYes && wellLight) {
-                                wellLight.intensity = 10; // Trigger the magic glow
+                            let response;
+                            if (currentPhraseIndex === 2) {
+                                response = isYes ? "Great! The well glows with power..." : "I'm going to pretend you said yes!";
+                                if (wellLight) wellLight.intensity = 10; // Well glows even if they sign 'No'
+                                currentPhraseIndex = 3; // Move to finding the note
+                            } else {
+                                if (isOk) {
+                                    response = "Reading the note...";
+                                    document.getElementById('note-ui').style.display = 'block';
+                                    document.getElementById('note-content').innerText = "True magic is not found in old wells, but in the signs we share with one another.";
+                                    paperMesh.visible = false;
+                                } else {
+                                    response = "Some secrets are best left unread.";
+                                }
+                                storyFinished = true;
                             }
                             updateResponseBubble(response);
-                            storyFinished = true;
+                            matchTimer = 0;
+                            jointMat.emissiveIntensity = 0;
                         }
                     } else {
                         matchTimer = 0;
-                        subText.innerText = "Nod your Fist ✊ for Yes | Index & Middle to Thumb 👌 for No";
+                        if (currentPhraseIndex === 4) {
+                            paperMesh.scale.set(1, 1, 1);
+                            paperMesh.position.y = 0.02;
+                        }
+                        if (currentPhraseIndex === 2) {
+                            subText.innerText = "Nod your Fist ✊ for Yes | Index & Middle to Thumb 👌 for No";
+                        } else {
+                            subText.innerText = "Sign 'OK' 👌 to select | Pinch 🤙 for No";
+                        }
                         subText.style.color = "#ddd";
                         jointMat.color.setHex(0x00d2ff);
                         jointMat.emissiveIntensity = 0;
@@ -735,7 +865,7 @@
                 }
 
                 if (storyFinished) {
-                    subText.innerText = "You've completed the story. Thanks for playing!";
+                    subText.innerText = "You're free to wander! Explore the sights with WASD and the 'Look' ✌️ gesture.";
                     return;
                 }
 
@@ -772,6 +902,8 @@
                 isHandDetected = false;
                 handGroup.visible = false;
                 yHistory.length = 0; // Clear history when hand is lost
+                matchTimer = 0;
+                jointMat.emissiveIntensity = 0;
                 subText.innerText = "WASD: Walk | V-Sign ✌️: Look around | Show hand to interact";
             }
         }
@@ -880,12 +1012,11 @@
                 if (currentPhraseIndex === 1 && !reachedWell) {
                     const direction = target.clone().sub(npcGroup.position).normalize();
                     npcGroup.position.addScaledVector(direction, 0.04);
-                    
-                    // Explicitly rotate fox to face the target it is walking towards
-                    const lookTarget = new THREE.Vector3(target.x, npcGroup.position.y, target.z);
-                    npcGroup.lookAt(lookTarget);
+
+                    // Face the direction of movement (the well)
+                    npcGroup.lookAt(target.x, npcGroup.position.y, target.z);
                 } else {
-                    // Face the player during conversation (Name Input or Magic Choice)
+                    // Face the player when stopped or during conversation
                     const playerTarget = new THREE.Vector3(camera.position.x, npcGroup.position.y, camera.position.z);
                     npcGroup.lookAt(playerTarget);
                     
@@ -904,6 +1035,13 @@
 
             // Pass elapsed time to the star shader for per-vertex animation
             stars.material.uniforms.uTime.value = Date.now() * 0.001;
+
+            // Animate well light pulse and flicker once activated
+            if (wellLight && wellLight.intensity > 0) {
+                const time = Date.now() * 0.005;
+                // Oscillate intensity between ~5 and ~15 with random jitter
+                wellLight.intensity = 10 + Math.sin(time) * 4 + (Math.random() - 0.5) * 1.5;
+            }
 
             // Make NPC face player
             //npcGroup.lookAt(camera.position.x, npcGroup.position.y, camera.position.z);
