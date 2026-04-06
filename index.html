@@ -142,7 +142,7 @@
 
     <!-- Webcam Feed -->
     <div class="video-container">
-        <video id="input_video"></video>
+        <video id="input_video" autoplay muted playsinline></video>
     </div>
 
     <!-- Three.js Canvas -->
@@ -161,6 +161,9 @@
         let wellLight; // To make the well glow
         let nameInputActive = false;
         let movementDelayActive = false;
+        let yaw = 0;   // Horizontal rotation
+        let pitch = 0; // Vertical rotation
+        let isLooking = false;
         const yHistory = [];
         const MAX_Y_HISTORY = 15; // Track last 15 frames (~0.5 seconds)
         
@@ -175,25 +178,41 @@
         // Crucial for GLTF models to display correct colors and vibrance
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = 1.0;
+        renderer.toneMappingExposure = 1.2; // Increased exposure to brighten the entire render
 
         const scene = new THREE.Scene();
         scene.background = new THREE.Color(0x020205); // Deep night blue
 
         // Fog for depth
-        scene.fog = new THREE.Fog(0x020205, 10, 50);
+        scene.fog = new THREE.Fog(0x020205, 15, 60); // Pushed fog back slightly for better visibility
 
         const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
         camera.position.y = 1.6; // Eye level
+        camera.rotation.order = 'YXZ'; // Standard for FPS navigation
         camera.position.z = 5;
 
         // Lights
-        const hemiLight = new THREE.HemisphereLight(0x1a1a3a, 0x050505, 0.8); // Brighter cool moonlight ambient
+        const hemiLight = new THREE.HemisphereLight(0x4a4a7a, 0x151525, 1.2); // Brighter sky/ground ambient
         scene.add(hemiLight);
 
-        const dirLight = new THREE.DirectionalLight(0xccccff, 0.7); // Stronger soft blue moonlight
-        dirLight.position.set(5, 15, 10);
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.2); // Added subtle global ambient light
+        scene.add(ambientLight);
+
+        const dirLight = new THREE.DirectionalLight(0xeeeeff, 1.2); // Stronger, whiter moonlight
         scene.add(dirLight);
+
+        // --- Moon ---
+        const moonGeometry = new THREE.SphereGeometry(2, 32, 32);
+        const moonMaterial = new THREE.MeshStandardMaterial({
+            color: 0xffffff,
+            emissive: 0xffffff,
+            emissiveIntensity: 1.2, // Brighter moon
+            fog: false // Keep moon visible through the forest fog
+        });
+        const moon = new THREE.Mesh(moonGeometry, moonMaterial);
+        moon.position.set(20, 40, -40);
+        scene.add(moon);
+        dirLight.position.copy(moon.position); // Align light source with moon position
 
         // --- Starfield ---
         const starGeometry = new THREE.BufferGeometry();
@@ -204,9 +223,12 @@
             vertexShader: `
                 attribute float aOffset;
                 attribute float aSpeed;
+                attribute vec3 aColor;
                 varying float vTwinkle;
+                varying vec3 vColor;
                 uniform float uTime;
                 void main() {
+                    vColor = aColor;
                     // Individual twinkle calculation
                     vTwinkle = 0.5 + 0.5 * sin(uTime * aSpeed + aOffset);
                     vec4 mvPosition = modelViewMatrix * vec4( position, 1.0 );
@@ -217,12 +239,13 @@
             `,
             fragmentShader: `
                 varying float vTwinkle;
+                varying vec3 vColor;
                 void main() {
                     float dist = distance(gl_PointCoord, vec2(0.5));
                     // Create a soft glowing circle
                     float alpha = smoothstep(0.5, 0.1, dist) * vTwinkle;
                     if (alpha < 0.01) discard;
-                    gl_FragColor = vec4(1.0, 1.0, 1.0, alpha);
+                    gl_FragColor = vec4(vColor, alpha);
                 }
             `,
             transparent: true,
@@ -233,6 +256,7 @@
         const starVertices = [];
         const starOffsets = [];
         const starSpeeds = [];
+        const starColors = [];
         for (let i = 0; i < 20000; i++) { // Doubled the star count
             const x = (Math.random() - 0.5) * 2000;
             const y = (Math.random() * 800) + 10; // Lifted stars slightly off the ground
@@ -240,10 +264,14 @@
             starVertices.push(x, y, z);
             starOffsets.push(Math.random() * Math.PI * 2);
             starSpeeds.push(1.5 + Math.random() * 2.5); // Variation in twinkle frequency
+            
+            const col = new THREE.Color().setHSL(Math.random(), 0.3, 0.9);
+            starColors.push(col.r, col.g, col.b);
         }
         starGeometry.setAttribute('position', new THREE.Float32BufferAttribute(starVertices, 3));
         starGeometry.setAttribute('aOffset', new THREE.Float32BufferAttribute(starOffsets, 1));
         starGeometry.setAttribute('aSpeed', new THREE.Float32BufferAttribute(starSpeeds, 1));
+        starGeometry.setAttribute('aColor', new THREE.Float32BufferAttribute(starColors, 3));
         const stars = new THREE.Points(starGeometry, starMaterial);
         scene.add(stars);
 
@@ -252,9 +280,27 @@
         scene.add(pointLight);
 
         // Environment (Floor/Terrain)
+        const grassCanvas = document.createElement('canvas');
+        grassCanvas.width = 256;
+        grassCanvas.height = 256;
+        const grassCtx = grassCanvas.getContext('2d');
+        grassCtx.fillStyle = '#348C31';
+        grassCtx.fillRect(0, 0, 256, 256);
+        for (let i = 0; i < 20000; i++) {
+            const x = Math.random() * 256;
+            const y = Math.random() * 256;
+            const shade = Math.floor(Math.random() * 50);
+            grassCtx.fillStyle = `rgb(${52 + shade}, ${140 + shade}, ${49 + shade})`;
+            grassCtx.fillRect(x, y, 2, 2);
+        }
+        const grassTexture = new THREE.CanvasTexture(grassCanvas);
+        grassTexture.wrapS = grassTexture.wrapT = THREE.RepeatWrapping;
+        grassTexture.repeat.set(20, 20);
+
         const floorGeometry = new THREE.PlaneGeometry(100, 100);
         const floorMaterial = new THREE.MeshStandardMaterial({ 
             color: 0x348C31, // Grassy green
+            map: grassTexture,
             roughness: 1.0,  // Non-reflective surface
             metalness: 0.0  // Non-metallic
         });
@@ -262,29 +308,31 @@
         floor.rotation.x = -Math.PI / 2; // Lay it flat
         scene.add(floor);
 
-        // Subtle grid for spatial orientation
-        const gridHelper = new THREE.GridHelper(100, 100, 0x112211, 0x050505); // Darkened grid
-        gridHelper.position.y = 0.001; // Avoid Z-fighting with the floor
-        scene.add(gridHelper);
-
-        // Build scenery: Low-poly Trees and Rocks
+        // Build scenery: Low-poly Trees, Rocks, and Glowing Flowers
         const treeTrunkGeo = new THREE.CylinderGeometry(0.15, 0.2, 1);
         const treeTrunkMat = new THREE.MeshStandardMaterial({ color: 0x5D4037 }); // Brown
         const treeLeavesGeo = new THREE.ConeGeometry(0.8, 2, 6);
         const treeLeavesMat = new THREE.MeshStandardMaterial({ color: 0x2E7D32 }); // Green
         const rockGeo = new THREE.DodecahedronGeometry(0.5, 0);
         const rockMat = new THREE.MeshStandardMaterial({ color: 0x757575 }); // Gray
+        const flowers = []; // Array to store flower objects for animation
+        
+        // Flower components
+        const flowerStemGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.2);
+        const flowerPetalGeo = new THREE.DodecahedronGeometry(0.1, 0);
+        const flowerColors = [0xff007f, 0xffd700, 0x00f2ff, 0xbc13fe, 0xff4500];
 
-        for (let i = 0; i < 80; i++) {
-            const x = (Math.random() - 0.5) * 80;
-            const z = (Math.random() - 0.5) * 80;
+        for (let i = 0; i < 160; i++) {
+            const x = (Math.random() - 0.5) * 100;
+            const z = (Math.random() - 0.5) * 100;
             
             // Avoid placing objects directly at the start or on the NPC
             const dist = Math.sqrt(x*x + z*z);
             if (dist < 6) continue;
 
-            if (Math.random() > 0.3) {
-                // Simple Tree
+            const type = Math.random();
+            if (type > 0.6) {
+                // Simple Tree (40% chance)
                 const tree = new THREE.Group();
                 const trunk = new THREE.Mesh(treeTrunkGeo, treeTrunkMat);
                 trunk.position.y = 0.5;
@@ -296,8 +344,35 @@
                 tree.userData.radius = 0.6; // Collision boundary
                 scene.add(tree);
                 collidables.push(tree);
+            } else if (type > 0.2) {
+                // Flower (40% chance)
+                const flower = new THREE.Group();
+                const stem = new THREE.Mesh(flowerStemGeo, treeTrunkMat);
+                stem.position.y = 0.1;
+                
+                const col = flowerColors[Math.floor(Math.random() * flowerColors.length)];
+                const petalMat = new THREE.MeshStandardMaterial({ 
+                    color: col,
+                    emissive: col,
+                    emissiveIntensity: 2.5 
+                });
+                const head = new THREE.Mesh(flowerPetalGeo, petalMat);
+                head.position.y = 0.25;
+                
+                flower.add(stem, head);
+                flower.position.set(x, 0, z);
+                flower.scale.setScalar(0.6 + Math.random() * 1.2);
+                scene.add(flower);
+                flowers.push(flower); // Add flower to the array
+                
+                // Add local illumination for some flowers
+                if (Math.random() > 0.85) {
+                    const fLight = new THREE.PointLight(col, 2.5, 5);
+                    fLight.position.set(x, 0.5, z);
+                    scene.add(fLight);
+                }
             } else {
-                // Random Rock
+                // Random Rock (20% chance)
                 const rock = new THREE.Mesh(rockGeo, rockMat);
                 rock.position.set(x, 0.2, z);
                 rock.rotation.set(Math.random(), Math.random(), Math.random());
@@ -553,6 +628,23 @@
                 cursorX = x;
                 cursorY = y;
 
+                // 1.5 Navigation Gesture: "Look" (V-Sign / Peace)
+                const isLookGesture = checkMatch(currentFingers, [0, 1, 1, 0, 0]);
+                if (isLookGesture) {
+                    isLooking = true;
+                    // Steering: Turn camera based on hand offset from center
+                    const dx = (cursorX - 0.5);
+                    const dy = (cursorY - 0.5);
+                    
+                    yaw -= dx * 0.03;   // Sensitivity
+                    pitch -= dy * 0.03;
+                    pitch = Math.max(-Math.PI / 3, Math.min(Math.PI / 3, pitch)); // Clamp vertical look
+                    
+                    jointMat.color.setHex(0xff00ff); // Purple skeleton for navigation mode
+                } else {
+                    isLooking = false;
+                }
+
                 // Track Y movement for nodding detection
                 yHistory.push(y);
                 if (yHistory.length > MAX_Y_HISTORY) yHistory.shift();
@@ -564,7 +656,7 @@
 
                 if (!isNearNPC) {
                     if (currentPhraseIndex === 0) {
-                        subText.innerText = "Walk around (WASD) and find the Fox.";
+                        subText.innerText = "WASD: Walk | V-Sign ✌️: Look around | Find Buddy";
                     } else if (currentPhraseIndex === 1 && !storyFinished) {
                         subText.innerText = "Don't lose him! Follow Buddy to the well.";
                     } else {
@@ -577,6 +669,11 @@
                 // 2.5 Skip gesture logic if we are just following Buddy
                 if (currentPhraseIndex === 1 && !storyFinished) {
                     subText.innerText = "Journey: " + PHRASES[currentPhraseIndex].text;
+                    return;
+                }
+
+                // If we are looking around, skip story gesture matching for this frame
+                if (isLooking) {
                     return;
                 }
 
@@ -597,7 +694,8 @@
 
                     // "No" detection: Index and Middle tips touching Thumb tip
                     // User requirement: Ring (3) and Pinky (4) must be down (curled)
-                    const isNo = distIndexThumb < 0.007 && distMiddleThumb < 0.007 && 
+                    // Relaxed the threshold to 0.02 for better reliability
+                    const isNo = distIndexThumb < 0.02 && distMiddleThumb < 0.02 && 
                                  currentFingers[3] === 0 && currentFingers[4] === 0;
                     
                     if (isYes || isNo) {
@@ -674,7 +772,7 @@
                 isHandDetected = false;
                 handGroup.visible = false;
                 yHistory.length = 0; // Clear history when hand is lost
-                subText.innerText = "WASD to Move | Show hand to interact";
+                subText.innerText = "WASD: Walk | V-Sign ✌️: Look around | Show hand to interact";
             }
         }
 
@@ -729,8 +827,7 @@
             });
             cameraUtils.start();
         } else {
-            taskDisplay.innerText = "Error: Camera access denied.";
-            subText.innerText = "Use HTTPS or localhost.";
+            subText.innerText = "Error: Camera access denied. Use HTTPS or localhost.";
             console.error("navigator.mediaDevices is undefined. Secure Context required.");
         }
 
@@ -750,6 +847,10 @@
 
         function animate() {
             requestAnimationFrame(animate);
+
+            // Apply Camera Rotation
+            camera.rotation.y = yaw;
+            camera.rotation.x = pitch;
 
             // Movement Logic
             const speed = 0.1;
@@ -795,6 +896,11 @@
                     }
                 }
             }
+
+            // Animate flowers swaying
+            flowers.forEach(flower => {
+                flower.rotation.z = Math.sin(Date.now() * 0.001 + flower.position.x * 0.1) * 0.1; // Subtle sway
+            });
 
             // Pass elapsed time to the star shader for per-vertex animation
             stars.material.uniforms.uTime.value = Date.now() * 0.001;
