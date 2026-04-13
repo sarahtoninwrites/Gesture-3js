@@ -45,7 +45,7 @@
             max-width: 600px;
             box-shadow: 0 0 15px rgba(0, 210, 255, 0.3);
         }
-        #buddy-name {
+        #guide-name {
             color: #00d2ff;
             font-weight: bold;
             margin-right: 10px;
@@ -149,7 +149,7 @@
 
     <div id="ui-layer">
         <div id="buddy-dialogue">
-            <span id="buddy-name">Buddy:</span>
+            <span id="guide-name">Guide:</span>
             <span id="buddy-text"></span>
         </div>
         <div id="sub-text">Prepare your hand!</div>
@@ -181,6 +181,8 @@
     <script type="module">
         import * as THREE from 'three';
         import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+        import { TGALoader } from 'three/addons/loaders/TGALoader.js';
 
         // --- GLOBAL VARIABLES ---
         const videoElement = document.getElementById('input_video');
@@ -188,13 +190,23 @@
         const cursor = document.getElementById('hand-cursor');
         const keyState = {}; // Track WASD
         const collidables = []; // Objects that the player cannot walk through
+        let npcGroup; // The Guide Orb container
         let paperMesh; // The interactable note
         let wellLight; // To make the well glow
         let nameInputActive = false;
         let movementDelayActive = false;
-        let yaw = 0;   // Horizontal rotation
-        let pitch = 0; // Vertical rotation
+        let playerX = 0;
+        let playerZ = 0;
+        let cameraPan = 0;
+        // Lerp factors for camera smoothing
+        const cameraLerpFactorX = 0.1;
+        const cameraLerpFactorY = 0.1;
+        const cameraLerpFactorZ = 0.05; // Slower follow on Z
         let isLooking = false;
+        let playerModel, mixer, walkAction;
+        let currentAction;
+        const clock = new THREE.Clock();
+
         const yHistory = [];
         const MAX_Y_HISTORY = 15; // Track last 15 frames (~0.5 seconds)
         
@@ -212,15 +224,24 @@
         renderer.toneMappingExposure = 1.2; // Increased exposure to brighten the entire render
 
         const scene = new THREE.Scene();
+        // Add a light to help see the character model better
+        const characterLight = new THREE.PointLight(0xffffff, 0.5, 10);
+        characterLight.position.set(0, 2, 0);
+        scene.add(characterLight);
+
         scene.background = new THREE.Color(0x020205); // Deep night blue
 
         // Fog for depth
         scene.fog = new THREE.Fog(0x020205, 15, 60); // Pushed fog back slightly for better visibility
 
         const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
-        camera.position.y = 1.6; // Eye level
-        camera.rotation.order = 'YXZ'; // Standard for FPS navigation
-        camera.position.z = 5;
+        // --- Camera Follow Configuration ---
+        const camOffsetPos = new THREE.Vector3(0, 1, 1.5); // Relative position to the cat
+        const camOffsetRot = new THREE.Euler(-0.1, 0, 0);   // Rotation offset (Pitch, Yaw, Roll)
+
+        camera.rotation.order = 'YXZ'; 
+        camera.position.copy(camOffsetPos);
+        camera.rotation.copy(camOffsetRot);
 
         // Lights
         const hemiLight = new THREE.HemisphereLight(0x4a4a7a, 0x151525, 1.2); // Brighter sky/ground ambient
@@ -230,6 +251,11 @@
         scene.add(ambientLight);
 
         const dirLight = new THREE.DirectionalLight(0xeeeeff, 1.2); // Stronger, whiter moonlight
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.width = 1024;
+        dirLight.shadow.mapSize.height = 1024;
+        dirLight.shadow.camera.near = 0.5;
+        dirLight.shadow.camera.far = 100;
         scene.add(dirLight);
 
         // --- Moon ---
@@ -329,6 +355,7 @@
         grassTexture.repeat.set(20, 20);
 
         const floorGeometry = new THREE.PlaneGeometry(100, 100);
+        // Ensure floor receives shadows
         const floorMaterial = new THREE.MeshStandardMaterial({ 
             color: 0x348C31, // Grassy green
             map: grassTexture,
@@ -336,6 +363,7 @@
             metalness: 0.0  // Non-metallic
         });
         const floor = new THREE.Mesh(floorGeometry, floorMaterial);
+        floor.receiveShadow = true;
         floor.rotation.x = -Math.PI / 2; // Lay it flat
         scene.add(floor);
 
@@ -424,29 +452,70 @@
         };
 
         const loader = new GLTFLoader(loadingManager);
+        const fbxLoader = new FBXLoader(loadingManager);
+        loadingManager.addHandler(/\.tga$/i, new TGALoader()); // Support TGA textures often found in FBX models
 
-        // Add a small character (NPC)
-        const npcGroup = new THREE.Group();
-        npcGroup.position.set(0, 0.5, -5); // Place it 5 units away
-        npcGroup.rotation.y = Math.PI / 2; // Rotate by 90 degrees
-        npcGroup.userData.radius = 0.8;
-        collidables.push(npcGroup);
-        scene.add(npcGroup);
+        // --- Load User Character (FBX) ---
+        fbxLoader.setPath('./cat/source/'); // Set the base path to the cat folder
+        fbxLoader.load('character.fbx', (fbx) => {
+            playerModel = fbx;
+            // FBX models often have very different scales than GLTF
+            playerModel.scale.setScalar(0.001); 
+            playerModel.position.set(0, 0, 0);
+            
+            // Ensure the model faces the camera initially
+            playerModel.rotation.y = 0; 
+            scene.add(playerModel);
 
-        loader.load('./fox.glb', (gltf) => {
-            const model = gltf.scene;
-            // Adjust scale if the blender model is too large/small
-            // model.scale.set(0.02, 0.02, 0.02); 
-            model.position.y = -5; 
-            npcGroup.add(model);
-        }, undefined, (error) => {
-            console.error('Fox load failed. Using fallback.', error);
-            npcGroup.add(new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.4), new THREE.MeshStandardMaterial({ color: 0xff4444 })));
+            // Setup Animations
+            mixer = new THREE.AnimationMixer(playerModel);
+            mixer.timeScale = 0.6; // Slow down the animation playback to match slower movement
+            
+            // Adjust based on your FBX's specific animation names/indices
+            if (fbx.animations.length > 0) {
+                // Only one animation exists (the walk cycle)
+                walkAction = mixer.clipAction(fbx.animations[0]);
+            }
+
+            // Set materials to respond to light
+            fbx.traverse(child => {
+                if (child.isMesh) {
+                    // Convert to MeshStandardMaterial for PBR rendering and texture support
+                    if (Array.isArray(child.material)) {
+                        child.material = child.material.map(mat => {
+                            return new THREE.MeshStandardMaterial({ map: mat.map, color: mat.color, roughness: 0.8, metalness: 0.1 });
+                        });
+                    } else {
+                        child.material = new THREE.MeshStandardMaterial({ map: child.material.map, color: child.material.color, roughness: 0.8, metalness: 0.1 });
+                    }
+                    child.castShadow = true;
+                    child.receiveShadow = true;
+                }
+            });
         });
+
+        // --- 1.2 GUIDE ORB SETUP ---
+        npcGroup = new THREE.Group();
+        npcGroup.position.set(3, 1.5, -2); // Positioned better in frame, slightly ahead of start
+        npcGroup.userData.radius = 0.8;
+        scene.add(npcGroup);
+        collidables.push(npcGroup);
+
+        const orbGeo = new THREE.SphereGeometry(0.2, 24, 24);
+        const orbMat = new THREE.MeshStandardMaterial({
+            color: 0x00aaff,
+            emissive: 0x00aaff,
+            emissiveIntensity: 8,
+            roughness: 0,
+            metalness: 1,
+            fog: false
+        });
+        const orb = new THREE.Mesh(orbGeo, orbMat);
+        npcGroup.add(orb);
 
         // Add a Well and a Wizard at a distance
         const wellGroup = new THREE.Group();
-        wellGroup.position.set(20, 0, -20);
+        wellGroup.position.set(25, 0, 0); // Farther along the path
         wellGroup.userData.radius = 0.9;
         collidables.push(wellGroup);
         scene.add(wellGroup);
@@ -472,11 +541,11 @@
         const paperMat = new THREE.MeshStandardMaterial({ color: 0xffffff, side: THREE.DoubleSide, fog: false });
         paperMesh = new THREE.Mesh(paperGeo, paperMat);
         paperMesh.rotation.x = -Math.PI / 2;
-        paperMesh.position.set(22, 0.02, -18); // Near the well
+        paperMesh.position.set(27, 0.02, 0); // Near the well on the path
         scene.add(paperMesh);
 
-        const npcLight = new THREE.PointLight(0xffaa00, 1.5, 8); // Warm light for NPC
-        npcLight.position.set(0, 2, 0);
+        const npcLight = new THREE.PointLight(0x00aaff, 2.5, 10); // Blueish glow for the Guide
+        npcLight.position.set(0, 0, 0); // Center the light inside the orb
         npcGroup.add(npcLight);
 
         function updateResponseBubble(text) {
@@ -569,7 +638,7 @@
         document.addEventListener('keyup', (e) => keyState[e.code] = false);
 
         // --- 2. LOGIC LAYER (Gesture Recognition) ---
-        
+
         // Human-readable mapping for MediaPipe Landmark Indices
         const HAND = {
             WRIST: 0, THUMB_TIP: 4, THUMB_IP: 3,
@@ -581,9 +650,8 @@
         // Phrase Dictionary: 1 = Extended, 0 = Curled
         // Order: [Thumb, Index, Middle, Ring, Pinky]
         const PHRASES = [
-            { name: "First Meeting", text: "Greet Buddy with a 'Hello' 🖐️", rules: [1, 1, 1, 1, 1], response: "Hi! I'm Buddy. Follow me!" },
-            // State for following Buddy to the well
-            { name: "The Journey", text: "Keep up with Buddy 🦊", rules: [], response: "We made it!" },
+            { name: "First Meeting", text: "Greet the Orb with a 'Hello' 🖐️", rules: [1, 1, 1, 1, 1], response: "Follow the light..." },
+            { name: "The Journey", text: "Follow the Orb 🌟", rules: [], response: "We made it!" },
             { name: "A Magical Choice", text: "Do you wish to learn magic? ✨", rules: null },
             { name: "Discovery", text: "Use 'Look' ✌️ to find the secret note nearby!", rules: null },
             { name: "The Secret", text: "Sign 'OK' 👌 to pick up and read the note!", rules: null }
@@ -678,17 +746,13 @@
                 const isLookGesture = checkMatch(currentFingers, [0, 1, 1, 0, 0]);
                 if (isLookGesture) {
                     isLooking = true;
-                    // Steering: Turn camera based on hand offset from center
-                    const dx = (cursorX - 0.5);
-                    const dy = (cursorY - 0.5);
-                    
-                    yaw -= dx * 0.03;   // Sensitivity
-                    pitch -= dy * 0.03;
-                    pitch = Math.max(-Math.PI / 3, Math.min(Math.PI / 3, pitch)); // Clamp vertical look
+                    // Pan: Move camera view ahead or behind player based on hand position
+                    cameraPan = (cursorX - 0.5) * 5;
                     
                     jointMat.color.setHex(0xff00ff); // Purple skeleton for navigation mode
                 } else {
                     isLooking = false;
+                    cameraPan *= 0.9; // Smooth return to center
                 }
 
                 // Track Y movement for nodding detection
@@ -700,18 +764,23 @@
                 const distToPaper = camera.position.distanceTo(paperMesh.position);
                 
                 // Determine if we are near the relevant target for the current phase
+                // For the orb, we check 2D distance so height doesn't interfere
+                const dx = camera.position.x - npcGroup.position.x;
+                const dz = camera.position.z - npcGroup.position.z;
+                const distToOrb2D = Math.sqrt(dx*dx + dz*dz);
+
                 let isNearTarget = false;
                 if (currentPhraseIndex <= 2) {
-                    isNearTarget = currentPhraseIndex === 2 ? distToNPC < 6 : distToNPC < 3;
+                    isNearTarget = currentPhraseIndex === 2 ? distToOrb2D < 6 : distToOrb2D < 3;
                 } else {
                     isNearTarget = distToPaper < 6; // Focus on the paper for discovery/reading
                 }
 
                 if (!isNearTarget) {
                     if (currentPhraseIndex === 0) {
-                        subText.innerText = "WASD: Walk | V-Sign ✌️: Look around | Find Buddy";
+                        subText.innerText = "WASD: Explore | V-Sign ✌️: Pan Camera | Find the Orb";
                     } else if (currentPhraseIndex === 1 && !storyFinished) {
-                        subText.innerText = "Don't lose him! Follow Buddy to the well.";
+                        subText.innerText = "Don't lose the light! Follow the Orb to the well.";
                     } else if (currentPhraseIndex === 3 || currentPhraseIndex === 4) {
                         subText.innerText = "Search the ground near the well...";
                         // Reset visual state if we walk away
@@ -733,13 +802,11 @@
                 // 2.5.5 Logic for finding the Paper with the "Look" gesture
                 if (currentPhraseIndex === 3 && !storyFinished) {
                     if (isLooking) {
-                        // Check if camera is pointing at the paper
-                        const camDir = new THREE.Vector3();
-                        camera.getWorldDirection(camDir);
-                        const toPaper = paperMesh.position.clone().sub(camera.position).normalize();
-                        const dot = camDir.dot(toPaper);
+                        // In 2.5D, we check if the paper is roughly in the center of our panned view
+                        const viewX = playerX + cameraPan;
+                        const distInView = Math.abs(viewX - paperMesh.position.x);
 
-                        if (dot > 0.96 && distToPaper < 5) {
+                        if (distInView < 1.5 && distToPaper < 5) {
                             matchTimer++;
                             
                             // Visual Expansion Effect: Scale the 3D note as you look at it
@@ -865,7 +932,7 @@
                 }
 
                 if (storyFinished) {
-                    subText.innerText = "You're free to wander! Explore the sights with WASD and the 'Look' ✌️ gesture.";
+                    subText.innerText = "The path is clear! Explore the forest with A/D and the 'Look' ✌️ gesture.";
                     return;
                 }
 
@@ -904,7 +971,7 @@
                 yHistory.length = 0; // Clear history when hand is lost
                 matchTimer = 0;
                 jointMat.emissiveIntensity = 0;
-                subText.innerText = "WASD: Walk | V-Sign ✌️: Look around | Show hand to interact";
+                subText.innerText = "WASD: Explore | V-Sign ✌️: Pan Camera | Show hand to interact";
             }
         }
 
@@ -980,55 +1047,88 @@
         function animate() {
             requestAnimationFrame(animate);
 
-            // Apply Camera Rotation
-            camera.rotation.y = yaw;
-            camera.rotation.x = pitch;
+            // Update animation mixer
+            const delta = clock.getDelta();
+            if (mixer) mixer.update(delta);
 
             // Movement Logic
-            const speed = 0.1;
-            const prevPos = camera.position.clone();
-            const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-            const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-            
-            // Flatten movement to XZ plane (walk, don't fly)
-            forward.y = 0; forward.normalize();
-            right.y = 0; right.normalize();
+            const speed = 0.03; // Reduced speed for a more natural walking pace
+            const prevX = playerX;
+            const prevZ = playerZ;
 
-            if (keyState['KeyW']) camera.position.addScaledVector(forward, speed);
-            if (keyState['KeyS']) camera.position.addScaledVector(forward, -speed);
-            if (keyState['KeyA']) camera.position.addScaledVector(right, -speed);
-            if (keyState['KeyD']) camera.position.addScaledVector(right, speed);
+            let moveX = 0;
+            let moveZ = 0;
 
-            // Collision detection for player
-            if (checkCollision(camera.position)) {
-                camera.position.copy(prevPos);
+            if (keyState['KeyA']) moveX -= 1; 
+            if (keyState['KeyD']) moveX += 1; 
+            if (keyState['KeyW']) moveZ -= 1; 
+            if (keyState['KeyS']) moveZ += 1; 
+
+            const isMoving = moveX !== 0 || moveZ !== 0;
+
+            if (isMoving) {
+                const length = Math.sqrt(moveX * moveX + moveZ * moveZ);
+                playerX += (moveX / length) * speed;
+                playerZ += (moveZ / length) * speed;
             }
 
-            // Fox movement and interaction logic
-            if (currentPhraseIndex >= 1 && !storyFinished && !movementDelayActive) {
-                const target = new THREE.Vector3(18, 0.5, -18);
-                const reachedWell = npcGroup.position.distanceTo(target) <= 0.5;
+            // Collision detection for player
+            if (checkCollision({ x: playerX, z: playerZ })) {
+                playerX = prevX;
+                playerZ = prevZ;
+            }
 
-                if (currentPhraseIndex === 1 && !reachedWell) {
-                    const direction = target.clone().sub(npcGroup.position).normalize();
-                    npcGroup.position.addScaledVector(direction, 0.04);
+            // Update Player Model
+            if (playerModel) {
+                playerModel.position.set(playerX, 0, playerZ);
+                
+                // Rotate to face movement direction
+                if (isMoving) {
+                    const angle = Math.atan2(moveX, moveZ);
+                    playerModel.rotation.y = angle;
+                }
 
-                    // Face the direction of movement (the well)
-                    npcGroup.lookAt(target.x, npcGroup.position.y, target.z);
-                } else {
-                    // Face the player when stopped or during conversation
-                    const playerTarget = new THREE.Vector3(camera.position.x, npcGroup.position.y, camera.position.z);
-                    npcGroup.lookAt(playerTarget);
-                    
-                    if (currentPhraseIndex === 1 && reachedWell && !nameInputActive && !storyFinished) {
-                        nameInputActive = true;
-                        updateResponseBubble("What is your name?");
-                        document.getElementById('name-input-container').style.display = 'block';
+                // Animation Logic
+                if (walkAction) {
+                    if (isMoving) {
+                        if (currentAction !== walkAction) {
+                            walkAction.reset().fadeIn(0.2).play();
+                            currentAction = walkAction;
+                        }
+                    } else {
+                        if (currentAction === walkAction) {
+                            walkAction.fadeOut(0.2);
+                            currentAction = null;
+                        }
                     }
                 }
             }
 
-            // Animate flowers swaying
+            // --- CAMERA LOGIC (2.5D Smooth Follow) ---
+            // 1. Calculate target position based on cat + offset + gesture pan
+            const desiredCamX = playerX + camOffsetPos.x + cameraPan;
+            const desiredCamY = camOffsetPos.y; 
+            const desiredCamZ = camOffsetPos.z; // Camera stays at a fixed depth offset
+
+            // 2. Calculate target rotation (adding a slight yaw shift for the look gesture)
+            const targetRotX = camOffsetRot.x;
+            const targetRotY = camOffsetRot.y - (cameraPan * 0.03); 
+            const targetRotZ = camOffsetRot.z;
+
+            // Lerp camera position
+            camera.position.x = THREE.MathUtils.lerp(camera.position.x, desiredCamX, cameraLerpFactorX);
+            camera.position.y = THREE.MathUtils.lerp(camera.position.y, desiredCamY, cameraLerpFactorY);
+            camera.position.z = THREE.MathUtils.lerp(camera.position.z, desiredCamZ, cameraLerpFactorZ);
+
+            // Lerp camera rotation for smooth transitions
+            camera.rotation.x = THREE.MathUtils.lerp(camera.rotation.x, targetRotX, 0.1);
+            camera.rotation.y = THREE.MathUtils.lerp(camera.rotation.y, targetRotY, 0.1);
+            camera.rotation.z = THREE.MathUtils.lerp(camera.rotation.z, targetRotZ, 0.1);
+
+            // --- GUIDE ORB LOGIC ---
+            updateGuideOrb();
+
+            // --- ENVIRONMENT ANIMATION ---
             flowers.forEach(flower => {
                 flower.rotation.z = Math.sin(Date.now() * 0.001 + flower.position.x * 0.1) * 0.1; // Subtle sway
             });
@@ -1043,10 +1143,26 @@
                 wellLight.intensity = 10 + Math.sin(time) * 4 + (Math.random() - 0.5) * 1.5;
             }
 
-            // Make NPC face player
-            //npcGroup.lookAt(camera.position.x, npcGroup.position.y, camera.position.z);
-
             renderer.render(scene, camera);
+        }
+
+        function updateGuideOrb() {
+            if (currentPhraseIndex >= 1 && !storyFinished && !movementDelayActive) {
+                const target = new THREE.Vector3(23, 1.5, 0); // Target at the well, matched height
+                const distToTarget = npcGroup.position.distanceTo(target);
+                const reachedWell = distToTarget <= 0.5;
+
+                if (currentPhraseIndex === 1 && !reachedWell) {
+                    // Move Orb toward the well
+                    const direction = target.clone().sub(npcGroup.position).normalize();
+                    npcGroup.position.addScaledVector(direction, 0.025); // Matched orb speed to player pace
+                } else if (currentPhraseIndex === 1 && reachedWell && !nameInputActive) {
+                    // Trigger Name Input upon arrival
+                    nameInputActive = true;
+                    updateResponseBubble("The path ends here. What is your name?");
+                    document.getElementById('name-input-container').style.display = 'block';
+                }
+            }
         }
 
         // Handle Resize
@@ -1059,5 +1175,3 @@
         animate();
 
     </script>
-</body>
-</html>

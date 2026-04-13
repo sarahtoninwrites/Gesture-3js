@@ -2,3 +2,5 @@
   Content-Type: model/gltf-binary
 /*.gltf
   Content-Type: model/gltf+json
+/*.fbx
+  Content-Type: application/octet-stream
